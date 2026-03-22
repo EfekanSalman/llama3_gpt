@@ -40,9 +40,11 @@ from torch.optim.lr_scheduler import LambdaLR
 from torch.utils.data import DataLoader
 from torch.utils.checkpoint import checkpoint_sequential
 
+from llama3_gpt.callbacks import CallbackList, ConsoleProgressCallback, DivergenceGuard
 from llama3_gpt.config import Config
 from llama3_gpt.data import batch_to_device
 from llama3_gpt.model import Llama3GPT
+from llama3_gpt.monitor import EarlyStopping, GradientMonitor, LossSmoother
 
 logger = logging.getLogger(__name__)
 
@@ -181,6 +183,31 @@ class Trainer:
         self.output_dir  = Path(tc.output_dir)
         self.output_dir.mkdir(parents=True, exist_ok=True)
 
+        # ── Monitoring ────────────────────────────────────────────────────────
+        self.grad_monitor = GradientMonitor(
+            model=self.model,
+            clip_threshold=tc.grad_clip,
+            track_layers=False,      # set True to debug specific layers
+        )
+        self.loss_smoother = LossSmoother(smoothing=0.95)
+        self.early_stopping = EarlyStopping(
+            patience=tc.early_stopping_patience,
+            min_delta=1e-4,
+        )
+
+        # ── Callbacks ─────────────────────────────────────────────────────────
+        self.callbacks = CallbackList([
+            ConsoleProgressCallback(
+                total_steps=tc.max_steps,
+                log_interval=tc.log_interval,
+            ),
+            DivergenceGuard(
+                threshold=4.0,
+                patience=50,
+                warmup_steps=tc.warmup_steps,
+            ),
+        ])
+
         self._log_memory_stats("After Trainer init")
 
     # ── Memory diagnostics ───────────────────────────────────────────────────
@@ -228,17 +255,13 @@ class Trainer:
 
     def train(self) -> None:
         """
-        Full training loop.
+        Full training loop with gradient monitoring, loss smoothing,
+        early stopping, divergence detection, and callback hooks.
 
-        Gradient accumulation pattern:
-            for micro_step in range(grad_accum_steps):
-                loss = forward(batch) / grad_accum_steps
-                loss.backward()
-            optimizer.step(); optimizer.zero_grad()
-
-        Dividing the loss by grad_accum_steps ensures gradients are
-        averaged (not summed) across accumulation steps, keeping the
-        effective gradient magnitude identical to a single large batch.
+        Trainer state dict keys passed to callbacks each step:
+            step, loss, smooth_loss, grad_norm, lr, stop_training
+        Additional keys on eval steps:
+            val_loss
         """
         try:
             import mlflow  # noqa: PLC0415
@@ -255,23 +278,32 @@ class Trainer:
             mlflow.set_experiment(tc.mlflow_experiment)
             mlflow.start_run(run_name=tc.run_name)
             mlflow.log_params(self.config.to_dict())
-            # Log model size as a run-level tag
-            n_params = self.model.num_parameters()
-            mlflow.set_tag("model_params", f"{n_params:,}")
+            mlflow.set_tag("model_params", f"{self.model.num_parameters():,}")
             logger.info("MLflow run started: %s", tc.run_name)
 
+        # ── Shared state dict ─────────────────────────────────────────────────
+        state: dict = {
+            "step":          self.global_step,
+            "loss":          0.0,
+            "smooth_loss":   0.0,
+            "grad_norm":     0.0,
+            "lr":            tc.learning_rate,
+            "stop_training": False,
+        }
+
         self.model.train()
-        train_iter  = iter(self.train_loader)
-        running_loss = 0.0
+        self.callbacks.on_train_begin(state)
+        train_iter = iter(self.train_loader)
 
         try:
-            while self.global_step < tc.max_steps:
+            while self.global_step < tc.max_steps and not state["stop_training"]:
+
+                # ── Gradient accumulation ─────────────────────────────────────
                 self.optimizer.zero_grad(set_to_none=True)
                 accum_loss = 0.0
 
-                # ── Gradient accumulation inner loop ─────────────────────────
-                for micro_step in range(tc.grad_accum_steps):
-                    batch = self._next_batch(train_iter)
+                for _ in range(tc.grad_accum_steps):
+                    batch     = self._next_batch(train_iter)
                     input_ids = batch["input_ids"].to(self.device, non_blocking=True)
                     labels    = batch["labels"].to(self.device,    non_blocking=True)
 
@@ -281,80 +313,91 @@ class Trainer:
                         enabled=self.use_amp,
                     ):
                         _, loss = self.model(input_ids, targets=labels)
-                        # Scale loss so gradients are averaged across micro-steps
-                        loss = loss / tc.grad_accum_steps
+                        loss    = loss / tc.grad_accum_steps
 
                     loss.backward()
                     accum_loss += loss.item()
 
-                # ── Gradient clipping ─────────────────────────────────────────
-                nn.utils.clip_grad_norm_(
-                    self.model.parameters(), max_norm=tc.grad_clip
-                )
+                # ── Gradient monitoring (pre-clip) ────────────────────────────
+                grad_stats = self.grad_monitor.record(self.global_step)
 
-                # ── Optimiser + scheduler step ────────────────────────────────
+                # ── Gradient clipping ─────────────────────────────────────────
+                nn.utils.clip_grad_norm_(self.model.parameters(), tc.grad_clip)
+
+                # ── Optimiser + scheduler ─────────────────────────────────────
                 self.optimizer.step()
                 self.scheduler.step()
                 self.global_step += 1
-                running_loss += accum_loss
 
-                # ── Logging ───────────────────────────────────────────────────
-                if self.global_step % 10 == 0:
-                    avg_loss = running_loss / 10
-                    current_lr = self.scheduler.get_last_lr()[0]
-                    logger.info(
-                        "step %6d | loss %.4f | lr %.2e",
-                        self.global_step, avg_loss, current_lr,
+                # ── Loss smoothing ────────────────────────────────────────────
+                smooth = self.loss_smoother.update(accum_loss)
+
+                # ── Update shared state ───────────────────────────────────────
+                current_lr = self.scheduler.get_last_lr()[0]
+                state.update({
+                    "step":        self.global_step,
+                    "loss":        accum_loss,
+                    "smooth_loss": smooth,
+                    "grad_norm":   grad_stats.global_norm,
+                    "lr":          current_lr,
+                })
+
+                # ── Callback: on_step_end ─────────────────────────────────────
+                self.callbacks.on_step_end(state)
+
+                # ── MLflow step metrics ───────────────────────────────────────
+                if mlflow_available and self.global_step % tc.log_interval == 0:
+                    mlflow.log_metrics(
+                        {
+                            "train/loss":        round(accum_loss, 5),
+                            "train/smooth_loss": round(smooth, 5),
+                            "train/perplexity":  round(math.exp(min(smooth, 20)), 3),
+                            "train/lr":          current_lr,
+                            **self.grad_monitor.to_log_dict(grad_stats),
+                        },
+                        step=self.global_step,
                     )
-                    if mlflow_available:
-                        mlflow.log_metrics(
-                            {
-                                "train/loss": avg_loss,
-                                "train/perplexity": math.exp(min(avg_loss, 20)),
-                                "train/lr": current_lr,
-                            },
-                            step=self.global_step,
-                        )
-                    running_loss = 0.0
 
-                # ── Evaluation ────────────────────────────────────────────────
+                # ── Evaluation + early stopping ───────────────────────────────
                 if (
                     self.global_step % tc.eval_interval == 0
                     and self.val_loader is not None
                 ):
-                    # Free activation memory before eval to give more headroom
                     torch.cuda.empty_cache()
                     val_loss = self.evaluate()
-                    logger.info(
-                        "step %6d | val_loss %.4f | val_ppl %.2f",
-                        self.global_step,
-                        val_loss,
-                        math.exp(min(val_loss, 20)),
-                    )
+                    state["val_loss"] = val_loss
+                    self.callbacks.on_eval_end(state)
+
                     if mlflow_available:
                         mlflow.log_metrics(
                             {
-                                "val/loss": val_loss,
-                                "val/perplexity": math.exp(min(val_loss, 20)),
+                                "val/loss":       round(val_loss, 5),
+                                "val/perplexity": round(math.exp(min(val_loss, 20)), 3),
                             },
                             step=self.global_step,
                         )
-                    # Return allocator cache to OS after eval — avoids
-                    # fragmentation-induced OOM on the next training step
+
+                    # Save best checkpoint and check patience
+                    should_stop = self.early_stopping.step(val_loss, self.global_step)
+                    if self.early_stopping.best_step == self.global_step:
+                        self.save_checkpoint(tag="best")
+                    if should_stop:
+                        logger.info("Early stopping — ending training loop.")
+                        state["stop_training"] = True
+
                     torch.cuda.empty_cache()
                     self.model.train()
 
-                # ── Checkpoint ────────────────────────────────────────────────
+                # ── Periodic checkpoint ───────────────────────────────────────
                 if self.global_step % tc.save_interval == 0:
                     self.save_checkpoint()
 
         finally:
-            # Always finalise the MLflow run, even on crash
+            self.callbacks.on_train_end(state)
             if mlflow_available:
                 mlflow.end_run()
                 logger.info("MLflow run ended.")
 
-        # Save final checkpoint
         self.save_checkpoint(tag="final")
 
     # ── Evaluation ───────────────────────────────────────────────────────────

@@ -121,6 +121,8 @@ class TrainingConfig:
     use_flash_attention: bool = True       # Flash Attention 2 if available
     compile_model: bool = False            # torch.compile — disable on <8 GB to save VRAM
     use_gradient_checkpointing: bool = True  # Recompute activations to save ~60 % VRAM
+    log_interval: int = 10                # Steps between console + MLflow metric logs
+    early_stopping_patience: int = 5      # Eval intervals without improvement before stop
 
 
 @dataclass
